@@ -17,6 +17,8 @@ class CausalLinkMonitor:
         # Encode the current_state as a mutable object.
         self.current_state = cs.CurrentState([],self.trace)
 
+        #TODO: build dictionary linking causal links to events
+
     # Check a state change against all active links.
 
     def check_state_change(self, changed_assignments: dict, successp: bool, conflicts: list[pp.LinkConflict]):
@@ -147,3 +149,24 @@ class CausalLinkMonitor:
             successp = False
             conflicts.append(pp.LinkConflict(link, value))
         return successp, conflicts
+
+    def observe_event(self, ev):
+        """
+        This function takes as input an event, and updates the active causal links based on which event has just been observed
+
+        :param ev: Observed Event
+        :return: None
+        """
+        #TODO: first locate actions that have been completed, and deactivate relevant causal links
+        #TODO: Second, locate actions that have been started and activate relevant causal links
+        #TODO: After a delay, verify that the newly activated causal links have been satisfied (in case of action failure)
+        pass
+
+    def observe_state(self, state):
+        """
+        This function takes as input a new state update (one changed predicate) and determines if a causal link has been broken
+        :param state: predicate with new assignment
+        :return: True if causal links still hold, false otherwise
+        """
+        #TODO: This may be as simple as a wrapper for check_state_change
+        pass
