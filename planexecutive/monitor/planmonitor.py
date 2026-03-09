@@ -71,7 +71,7 @@ class CausalLinkMonitor:
                 for rlk in rlks:
                     self.active_links.remove(rlk)
                     print(f'         {rlk}.')
-
+        return True, []
     # Update monitor for completed action.
     # - Enable links produced by action.
     #  - Check new links against state.
@@ -150,17 +150,29 @@ class CausalLinkMonitor:
             conflicts.append(pp.LinkConflict(link, value))
         return successp, conflicts
 
-    def observe_event(self, ev):
-        """
+    def observe_event(self, event):
+        """t
         This function takes as input an event, and updates the active causal links based on which event has just been observed
-
+    NOTE: This currently assumes that actions have unique names. The rest of this is built on assuming we are passed actions directly instead of observed event strings.
         :param ev: Observed Event
         :return: None
         """
-        #TODO: first locate actions that have been completed, and deactivate relevant causal links
-        #TODO: Second, locate actions that have been started and activate relevant causal links
+        action_name = event["action_name"]
+        timing = event["timing"]
+        action = None
+        for l in self.links:
+            if l.producer.operator == action_name:
+                action = l.producer
+                break
+            if l.consumer.operator == action_name:
+                action = l.consumer
+                break
+        if timing == "START":
+            return self.monitor_action_start(action)
+        else:
+            return self.monitor_completed_action(action, True, [])
         #TODO: After a delay, verify that the newly activated causal links have been satisfied (in case of action failure)
-        pass
+
 
     def observe_state(self, state):
         """
@@ -168,5 +180,4 @@ class CausalLinkMonitor:
         :param state: predicate with new assignment
         :return: True if causal links still hold, false otherwise
         """
-        #TODO: This may be as simple as a wrapper for check_state_change
-        pass
+        return self.check_state_change(state, True, [])
