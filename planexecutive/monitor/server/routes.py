@@ -1,0 +1,39 @@
+from fastapi import APIRouter, Request
+from .adaptors import PlanPayloadAdapter, EventPayloadAdapter, StateUpdatePayloadAdapter
+import time
+
+router = APIRouter()
+
+@router.post("/initialize-full-plan")
+async def initialize_full_plan(request: Request):
+    monitor_server = request.app.state.monitor_server
+    plan = await PlanPayloadAdapter.parse_plan_json(request)
+    monitor_server.initialize_full_plan(plan)
+    return {"status": "Plan initialized successfully"}
+
+@router.post("/observe-state-update")
+async def receive_state_update(request: Request):
+    monitor_server = request.app.state.monitor_server
+    update = await StateUpdatePayloadAdapter.parse_update_json(request)
+    successp, conflicts = monitor_server.update_state(update)
+    print(f"conflicts: {conflicts}")
+    return {"status": "State update received", "success": successp, "conflicts": [str(c) for c in conflicts] if conflicts else []}
+
+@router.post("/observe-event")
+async def observe_event(request: Request):
+    monitor_server = request.app.state.monitor_server
+    event = await EventPayloadAdapter.parse_event_json(request)
+    successp, conflicts = monitor_server.observe_event(event)
+    return {"status": "Event observed", "success": successp, "conflicts": [str(c) for c in conflicts] if conflicts else []}
+
+@router.get("/active-links")
+async def get_active_links(request: Request):
+    monitor_server = request.app.state.monitor_server
+    active_links = monitor_server.get_active_links()
+    return {"active_links": active_links}
+
+@router.get("/current-state")
+async def get_current_state(request: Request):
+    monitor_server = request.app.state.monitor_server
+    current_state = monitor_server.get_current_state()
+    return current_state
