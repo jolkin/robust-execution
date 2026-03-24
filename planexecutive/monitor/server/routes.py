@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Request
-from .adaptors import PlanPayloadAdapter, EventPayloadAdapter, StateUpdatePayloadAdapter
+from .adaptors import PlanPayloadAdapter, StatePlanPayloadAdapter, EventPayloadAdapter, StateUpdatePayloadAdapter
 import time
 
 router = APIRouter()
@@ -10,6 +10,13 @@ async def initialize_full_plan(request: Request):
     plan = await PlanPayloadAdapter.parse_plan_json(request)
     monitor_server.initialize_full_plan(plan)
     return {"status": "Plan initialized successfully"}
+
+@router.post("/initialize-state-plan")
+async def initialize_state_plan(request: Request):
+    monitor_server = request.app.state.monitor_server
+    plan = await StatePlanPayloadAdapter.parse_state_plan_json(request)
+    monitor_server.initialize_plan(plan)
+    return {"status": "State plan initialized successfully"}
 
 @router.post("/observe-state-update")
 async def receive_state_update(request: Request):
