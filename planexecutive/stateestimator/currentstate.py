@@ -1,5 +1,9 @@
+import logging
+
 import model.states.state as st
 import model.states.assignment as asn
+
+log = logging.getLogger("monitor.state")
 
 class CurrentState(st.State):
 
@@ -22,8 +26,8 @@ class CurrentState(st.State):
         # changed_assignments is a set of variable assignments.
         # Called for effect.
         if self.trace:
-            print(f'         Updating state:')
+            log.info("Updating state:")
+            for variable, value in changed_assignments.items():
+                log.info("  %s = %s", variable, value)
         for variable, value in changed_assignments.items():
-            if self.trace:
-                print(f'           {variable} = {value}')
             self.assign_current_value(variable, value)

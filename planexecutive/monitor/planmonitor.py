@@ -1,6 +1,10 @@
+import logging
+
 import model.actions.action as am
 import planexecutive.stateestimator.currentstate as cs
 import model.plans.partialorderplan as pp
+
+log = logging.getLogger("monitor.causal_links")
 
 # Causal Link Monitor:
 
@@ -17,7 +21,14 @@ class CausalLinkMonitor:
         # Encode the current_state as a mutable object.
         self.current_state = cs.CurrentState([],self.trace)
 
-        #TODO: build dictionary linking causal links to events
+        # Log plan summary on initialization.
+        log.info("CausalLinkMonitor initialized with %d causal link(s) across %d action(s)",
+                 len(self.links), len(p.actions))
+        if self.trace:
+            for i, link in enumerate(self.links):
+                log.info("  Link[%d]: %s", i, link)
+            if p.start_action:
+                log.info("  Start action: %s", p.start_action.operator)
 
     # Check a state change against all active links.
 
@@ -27,11 +38,11 @@ class CausalLinkMonitor:
 
         if self.active_links == list():
             if self.trace:
-                print(f'         No past active links to check.')
+                log.debug("State change check: no active links to check")
 
         else:
             if self.trace:
-                print(f'         Checking past active links')
+                log.info("Checking state change against %d active link(s)", len(self.active_links))
 
             for variable, value in changed_assignments.items():
 
@@ -41,9 +52,9 @@ class CausalLinkMonitor:
 
                     if self.trace:
                         if successp:
-                            print(f'            Satisfies link {link}.')
+                            log.debug("    OK: %s", link)
                         else:
-                            print(f'            Violates link {link}.')
+                            log.warning("    VIOLATION: %s=%s violates link %s", variable, value, link)
 
         return successp, conflicts
 
@@ -54,24 +65,29 @@ class CausalLinkMonitor:
         # Tells monitor that action just started.
         # Monitor removes the active causal links that action consumes.
 
+        log.info("ACTION START: %s", action.operator)
+
         # Deactivates active links that action consumes.
-        rlks = []
+        consumed = []
         for link in self.active_links:
             if action == link.consumer:
-                # print(f'      {action} consumes link {link}.')
-                rlks.append(link)
-            # else:
-            #    print(f'      {action} does not consume link {link}.')
+                consumed.append(link)
+
+        # Always remove consumed links.
+        for link in consumed:
+            self.active_links.remove(link)
 
         if self.trace:
-            if rlks == list():
-                print(f'      No links consumed.')
+            if not consumed:
+                log.info("  No links consumed by %s", action.operator)
             else:
-                print(f'      Links consumed:')
-                for rlk in rlks:
-                    self.active_links.remove(rlk)
-                    print(f'         {rlk}.')
+                log.info("  Links consumed by %s:", action.operator)
+                for link in consumed:
+                    log.info("    Consumed: %s", link)
+            log.info("  Active links remaining: %d", len(self.active_links))
+
         return True, []
+
     # Update monitor for completed action.
     # - Enable links produced by action.
     #  - Check new links against state.
@@ -84,17 +100,19 @@ class CausalLinkMonitor:
         # - Action was just completed.
         # - State was observed and updated since action produced its effects.
 
+        log.info("ACTION END: %s", action.operator)
+
         # Activate each link that action produces.
         slinks = action.successor_links
         if slinks == list():
             if self.trace:
-                print(f'      Action activates no links.')
+                log.info("  %s produces no new links", action.operator)
         else:
             if self.trace:
-                print(f'      Action activates links:')
+                log.info("  %s activates %d link(s):", action.operator, len(slinks))
                 for slink in slinks:
-                    print(f'         {slink}:')
-                print(f'      Check new links against state:')
+                    log.info("    Activated: %s", slink)
+                log.info("  Checking newly activated links against current state:")
 
             # Check each link produced against the current state.
             for link in slinks:
@@ -103,16 +121,17 @@ class CausalLinkMonitor:
 
                 if self.trace:
                     if successp:
-                        print(f'         State satisfies link {link}.')
+                        log.info("    OK: state satisfies %s", link)
                     else:
-                        print(f'         State violates link {link}.')
+                        log.warning("    VIOLATION: state violates %s", link)
 
-        if self.active_links == list():
-            print(f'      No links currently active.')
-        else:
-            print(f'      Current active links:')
-            for link in self.active_links:
-                 print(f'         {link}')
+        if self.trace:
+            if self.active_links == list():
+                log.info("  No links currently active")
+            else:
+                log.info("  Currently active links (%d):", len(self.active_links))
+                for link in self.active_links:
+                     log.info("    %s", link)
 
         return successp, conflicts
 
@@ -123,17 +142,17 @@ class CausalLinkMonitor:
         # A conflict is a violated link plus the state value that violates the condition.
         state = self.current_state
 
- #       print(f'Checking link {link}. against {state}')
-
         condition = link.condition
         cvar = condition.variable
         cval = condition.value
         oval = state.value(cvar)
         if oval is not None and oval != cval:
-            # Record conflict when state violates the link’s condition.
+            # Record conflict when state violates the link's condition.
             satisfiedp = False
             conflict = pp.LinkConflict(link, oval)
             conflicts.append(conflict)
+            if self.trace:
+                log.warning("  CONFLICT: %s (expected %s=%s, observed %s=%s)", link, cvar, cval, cvar, oval)
         return satisfiedp, conflicts
 
     @staticmethod
@@ -148,17 +167,24 @@ class CausalLinkMonitor:
         if variable == cvar and value != cond.value:
             successp = False
             conflicts.append(pp.LinkConflict(link, value))
+            log.warning("  CONFLICT: assignment %s=%s violates link %s (expected %s=%s)",
+                        variable, value, link, cvar, cond.value)
         return successp, conflicts
 
     def observe_event(self, event):
-        """t
+        """
         This function takes as input an event, and updates the active causal links based on which event has just been observed
     NOTE: This currently assumes that actions have unique names. The rest of this is built on assuming we are passed actions directly instead of observed event strings.
         :param ev: Observed Event
         :return: None
         """
         action_name = event["action_name"]
+        action_name = action_name.split("_")[0] if "_" in action_name else action_name
         timing = event["timing"]
+
+        if self.trace:
+            log.info("Observed event: action=%s timing=%s", action_name, timing)
+
         action = None
         for l in self.links:
             if l.producer.operator == action_name:
@@ -167,6 +193,11 @@ class CausalLinkMonitor:
             if l.consumer.operator == action_name:
                 action = l.consumer
                 break
+
+        if action is None:
+            log.warning("No action found in causal links matching '%s' — event ignored", action_name)
+            return True, []
+
         if timing == "START":
             return self.monitor_action_start(action)
         else:
@@ -180,4 +211,6 @@ class CausalLinkMonitor:
         :param state: predicate with new assignment
         :return: True if causal links still hold, false otherwise
         """
+        if self.trace:
+            log.info("Observed state update: %s", state)
         return self.check_state_change(state, True, [])

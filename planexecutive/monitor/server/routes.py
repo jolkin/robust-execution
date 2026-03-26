@@ -1,6 +1,9 @@
+import logging
+
 from fastapi import APIRouter, Request
 from .adaptors import PlanPayloadAdapter, StatePlanPayloadAdapter, EventPayloadAdapter, StateUpdatePayloadAdapter
-import time
+
+log = logging.getLogger("monitor.routes")
 
 router = APIRouter()
 
@@ -23,7 +26,8 @@ async def receive_state_update(request: Request):
     monitor_server = request.app.state.monitor_server
     update = await StateUpdatePayloadAdapter.parse_update_json(request)
     successp, conflicts = monitor_server.update_state(update)
-    print(f"conflicts: {conflicts}")
+    if conflicts:
+        log.warning("State update conflicts: %s", [str(c) for c in conflicts])
     return {"status": "State update received", "success": successp, "conflicts": [str(c) for c in conflicts] if conflicts else []}
 
 @router.post("/observe-event")
