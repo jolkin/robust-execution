@@ -2,9 +2,11 @@ import asyncio
 import json
 import logging
 import os
+from datetime import datetime, timezone
 
 from contextlib import asynccontextmanager
 
+import httpx
 import websockets
 from fastapi import FastAPI
 from .routes import router
@@ -14,6 +16,8 @@ from planexecutive.monitor.planmonitor import CausalLinkMonitor
 log = logging.getLogger("monitor.server")
 
 TELEMETRY_WS_URL = os.environ.get("TELEMETRY_WS_URL", "ws://127.0.0.1:8002/ws")
+VIOLATION_CALLBACK_URL = os.environ.get("VIOLATION_CALLBACK_URL", "")
+PLAN_VIS_URL = os.environ.get("PLAN_VIS_URL", "")
 RECONNECT_DELAY = float(os.environ.get("MONITOR_WS_RECONNECT_DELAY", "3.0"))
 
 
@@ -22,6 +26,8 @@ class MonitorServer:
     def __init__(self):
         self.monitor = None
         self.lock = Lock()
+        self._callback_url = VIOLATION_CALLBACK_URL
+        self._plan_vis_url = PLAN_VIS_URL
 
     def initialize_plan(self, plan):
         """
@@ -81,13 +87,73 @@ class MonitorServer:
         self.lock.release()
         return state
 
+    async def report_violations(self, conflicts, source: str):
+        """POST violation details to the configured callback URL."""
+        if not self._callback_url or not conflicts:
+            return
+        payload = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "source": source,
+            "violations": [str(c) for c in conflicts],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(self._callback_url, json=payload)
+                log.info("Reported %d violation(s) to callback (status=%s)",
+                         len(conflicts), resp.status_code)
+        except Exception as exc:
+            log.warning("Failed to report violations to callback: %s", exc)
+
+    async def report_to_plan_vis(self, update: dict, successp: bool, conflicts):
+        """POST a state update (with any violations) to the plan visualization server."""
+        if not self._plan_vis_url:
+            return
+        violation_details = []
+        for c in conflicts:
+            cond = c.link.condition
+            violation_details.append({
+                "variable": cond.variable,
+                "expected": cond.value,
+                "observed": c.observed_value,
+                "causalLinkLabel": f"{cond.variable} = {cond.value}",
+                "description": str(c),
+            })
+        payload = {
+            "type": "state-update",
+            "update": update,
+            "success": successp,
+            "violations": violation_details,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                await client.post(
+                    f"{self._plan_vis_url}/monitor-event", json=payload)
+        except Exception as exc:
+            log.warning("Failed to report to plan vis: %s", exc)
+
+
+def _event_name_to_timing(event_name: str) -> str:
+    """Derive START or END timing from the event name itself.
+
+    Kirk uppercase:  SCIENCE_START_18 → START,  SCIENCE_END_18 → END
+    PDDL lowercase:  drive_1_start   → START,  drive_1_end    → END
+    """
+    import re
+    m = re.match(r'^.+?_(START|END)_\d+$', event_name)
+    if m:
+        return m.group(1)
+    if event_name.endswith("_start"):
+        return "START"
+    if event_name.endswith("_end"):
+        return "END"
+    return "END"
+
 
 async def _telemetry_listener(monitor_server: MonitorServer):
     """Connect to the telemetry WebSocket and forward events to the monitor.
 
-    Translates telemetry messages into observe_event calls:
-      - "command" events (dispatcher dispatched an action) → timing "START"
-      - "execution" events (action completed)              → timing "END"
+    Derives START/END timing from the event name (e.g. drive_1_start → START,
+    drive_1_end → END) rather than from the telemetry message type.
     """
     while True:
         try:
@@ -108,22 +174,24 @@ async def _telemetry_listener(monitor_server: MonitorServer):
                     if not event_name:
                         continue
 
-                    if msg_type == "command":
-                        timing = "START"
-                    elif msg_type == "execution":
-                        timing = "END"
-                    else:
+                    # Only process command and execution telemetry messages
+                    if msg_type not in ("command", "execution"):
                         continue
+
+                    timing = _event_name_to_timing(event_name)
 
                     if monitor_server.monitor is None:
                         log.debug("Monitor not yet initialized — skipping %s event for %s",
                                   timing, event_name)
                         continue
 
-                    monitor_server.observe_event({
+                    successp, conflicts = monitor_server.observe_event({
                         "action_name": event_name,
                         "timing": timing,
                     })
+                    if conflicts:
+                        await monitor_server.report_violations(
+                            conflicts, source=f"event:{timing}:{event_name}")
 
         except (
             websockets.ConnectionClosed,

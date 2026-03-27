@@ -35,13 +35,15 @@ class StatePlanPayloadAdapter:
         # ── Build Action objects from episodes ──────────────────────────
         # Key actions by (startEvent, endEvent).
         # goalEpisodes supply preconditions; valueEpisodes supply effects.
+        # Action names are derived from the start event (not the activity
+        # name) so that actions with the same activity are distinguishable.
         action_info = {}  # (startEvent, endEvent) -> dict
 
         for ep in goal_episodes:
             key = (ep["startEvent"], ep["endEvent"])
             if key not in action_info:
                 action_info[key] = {
-                    "name": ep.get("activityName", ep.get("$id", str(key))),
+                    "name": StatePlanPayloadAdapter._event_to_action_name(ep["startEvent"]),
                     "preconditions": [],
                     "effects": [],
                 }
@@ -58,7 +60,7 @@ class StatePlanPayloadAdapter:
             key = (ep["startEvent"], ep["endEvent"])
             if key not in action_info:
                 action_info[key] = {
-                    "name": ep.get("activityName", ep.get("$id", str(key))),
+                    "name": StatePlanPayloadAdapter._event_to_action_name(ep["startEvent"]),
                     "preconditions": [],
                     "effects": [],
                 }
@@ -83,6 +85,14 @@ class StatePlanPayloadAdapter:
 
         if start_action is None and actions:
             start_action = actions[0]
+
+        # Map the plan's declared startEvent to the start action so causal
+        # links originating from it can find their producer.
+        if start_action is not None:
+            plan_start_event = plan_data.get("startEvent", "")
+            if plan_start_event:
+                end_event_to_action.setdefault(plan_start_event, start_action)
+                start_event_to_action.setdefault(plan_start_event, start_action)
 
         # ── Build CausalLinks from annotated temporal constraints ───────
         links = []
@@ -143,6 +153,27 @@ class StatePlanPayloadAdapter:
                 if variable:
                     return asn.Assignment(variable, value)
         return None
+
+    @staticmethod
+    def _event_to_action_name(start_event: str) -> str:
+        """Derive a unique action name from a start event name.
+
+        Strips the '_start' or '_START_<id>' suffix so the name matches
+        what the monitor will extract from dispatched event names.
+        E.g. 'SCIENCE_START_18' -> 'SCIENCE_18',
+             'drive_1_start'    -> 'drive_1',
+             'plan-setup_start' -> 'plan-setup'.
+        """
+        import re
+        # Kirk uppercase: NAME_START_ID  (e.g. SCIENCE_START_18)
+        m = re.match(r'^(.+?)_START_(\d+)$', start_event)
+        if m:
+            return f"{m.group(1)}_{m.group(2)}"
+        # PDDL lowercase: name_N_start  (e.g. drive_1_start)
+        if start_event.endswith("_start"):
+            return start_event[:-6]  # remove '_start'
+        # Fallback: return as-is
+        return start_event
 
     @staticmethod
     def _causal_link_to_assignment(cl_annotation: dict):

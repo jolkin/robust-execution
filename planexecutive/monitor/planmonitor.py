@@ -171,19 +171,42 @@ class CausalLinkMonitor:
                         variable, value, link, cvar, cond.value)
         return successp, conflicts
 
+    @staticmethod
+    def _event_to_action_name(event_name: str) -> str:
+        """Derive the action name from a dispatched event name.
+
+        Strips '_start'/'_end' (PDDL) or '_START_N'/'_END_N' (Kirk)
+        suffixes to match the operator name assigned during plan parsing.
+        E.g. 'SCIENCE_START_18' -> 'SCIENCE_18',
+             'SCIENCE_END_18'   -> 'SCIENCE_18',
+             'drive_1_start'    -> 'drive_1',
+             'drive_1_end'      -> 'drive_1'.
+        """
+        import re
+        # Kirk uppercase: NAME_START_ID or NAME_END_ID
+        m = re.match(r'^(.+?)_(?:START|END)_(\d+)$', event_name)
+        if m:
+            return f"{m.group(1)}_{m.group(2)}"
+        # PDDL lowercase: name_N_start or name_N_end
+        if event_name.endswith("_start"):
+            return event_name[:-6]
+        if event_name.endswith("_end"):
+            return event_name[:-4]
+        return event_name
+
     def observe_event(self, event):
         """
-        This function takes as input an event, and updates the active causal links based on which event has just been observed
-    NOTE: This currently assumes that actions have unique names. The rest of this is built on assuming we are passed actions directly instead of observed event strings.
-        :param ev: Observed Event
-        :return: None
+        This function takes as input an event, and updates the active causal links based on which event has just been observed.
+        The action name is derived by stripping start/end suffixes from the event name.
+        :param event: Observed Event dict with 'action_name' and 'timing'
+        :return: (successp, conflicts)
         """
-        action_name = event["action_name"]
-        action_name = action_name.split("_")[0] if "_" in action_name else action_name
+        raw_name = event["action_name"]
+        action_name = self._event_to_action_name(raw_name)
         timing = event["timing"]
 
         if self.trace:
-            log.info("Observed event: action=%s timing=%s", action_name, timing)
+            log.info("Observed event: raw=%s action=%s timing=%s", raw_name, action_name, timing)
 
         action = None
         for l in self.links:
@@ -195,14 +218,14 @@ class CausalLinkMonitor:
                 break
 
         if action is None:
-            log.warning("No action found in causal links matching '%s' — event ignored", action_name)
+            log.warning("No action found in causal links matching '%s' (from event '%s') — event ignored",
+                        action_name, raw_name)
             return True, []
 
         if timing == "START":
             return self.monitor_action_start(action)
         else:
             return self.monitor_completed_action(action, True, [])
-        #TODO: After a delay, verify that the newly activated causal links have been satisfied (in case of action failure)
 
 
     def observe_state(self, state):

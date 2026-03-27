@@ -28,6 +28,8 @@ async def receive_state_update(request: Request):
     successp, conflicts = monitor_server.update_state(update)
     if conflicts:
         log.warning("State update conflicts: %s", [str(c) for c in conflicts])
+        await monitor_server.report_violations(conflicts, source="state-update")
+    await monitor_server.report_to_plan_vis(update, successp, conflicts)
     return {"status": "State update received", "success": successp, "conflicts": [str(c) for c in conflicts] if conflicts else []}
 
 @router.post("/observe-event")
@@ -35,6 +37,8 @@ async def observe_event(request: Request):
     monitor_server = request.app.state.monitor_server
     event = await EventPayloadAdapter.parse_event_json(request)
     successp, conflicts = monitor_server.observe_event(event)
+    if conflicts:
+        await monitor_server.report_violations(conflicts, source="event-observation")
     return {"status": "Event observed", "success": successp, "conflicts": [str(c) for c in conflicts] if conflicts else []}
 
 @router.get("/active-links")
