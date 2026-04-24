@@ -19,6 +19,7 @@ TELEMETRY_WS_URL = os.environ.get("TELEMETRY_WS_URL", "ws://127.0.0.1:8002/ws")
 VIOLATION_CALLBACK_URL = os.environ.get("VIOLATION_CALLBACK_URL", "")
 PLAN_VIS_URL = os.environ.get("PLAN_VIS_URL", "")
 RECONNECT_DELAY = float(os.environ.get("MONITOR_WS_RECONNECT_DELAY", "3.0"))
+LINK_VERIFY_DELAY = float(os.environ.get("LINK_VERIFY_DELAY", "1.0"))
 
 
 class MonitorServer:
@@ -59,10 +60,54 @@ class MonitorServer:
 
     def observe_event(self, event):
         self.lock.acquire()
+        active_before = len(self.monitor.active_links)
         successp, conflicts = self.monitor.observe_event(event)
+        links_activated = len(self.monitor.active_links) > active_before
         self.lock.release()
         if conflicts:
             log.warning("Event observation produced %d conflict(s): %s",
+                        len(conflicts), [str(c) for c in conflicts])
+        # When new causal links are activated, schedule a delayed verification
+        # against the current world state.
+        if links_activated:
+            self._schedule_deferred_verification()
+        return successp, conflicts
+
+    def _schedule_deferred_verification(self):
+        """Schedule a delayed check of active links against the current state."""
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            log.debug("No event loop available for deferred verification")
+            return
+        loop.create_task(self._deferred_link_verification())
+
+    async def _deferred_link_verification(self):
+        """Wait a short period then verify all active causal links against the
+        current world state.  This catches violations shortly after link
+        activation without waiting for an external state update."""
+        await asyncio.sleep(LINK_VERIFY_DELAY)
+        successp, conflicts = self.verify_active_links()
+        if conflicts:
+            await self.report_violations(conflicts, source="deferred-verification")
+            # Build a synthetic update dict from the conflicting variables so
+            # the plan visualization can highlight the violations.
+            update = {}
+            for c in conflicts:
+                cond = c.link.condition
+                update[cond.variable] = c.observed_value
+            await self.report_to_plan_vis(update, successp, conflicts)
+
+    def verify_active_links(self):
+        """Check all active links against the current world state."""
+        self.lock.acquire()
+        if self.monitor is None:
+            self.lock.release()
+            return True, []
+        successp, conflicts = self.monitor.verify_active_links()
+        self.lock.release()
+        if conflicts:
+            log.warning("Deferred verification produced %d conflict(s): %s",
                         len(conflicts), [str(c) for c in conflicts])
         return successp, conflicts
 

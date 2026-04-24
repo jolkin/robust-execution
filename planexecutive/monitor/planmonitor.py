@@ -228,6 +228,32 @@ class CausalLinkMonitor:
             return self.monitor_completed_action(action, True, [])
 
 
+    def verify_active_links(self):
+        """Check all currently active links against the current state.
+
+        Returns (successp, conflicts) just like the other check methods.
+        """
+        if not self.active_links:
+            if self.trace:
+                log.debug("Deferred verification: no active links to check")
+            return True, []
+
+        if self.trace:
+            log.info("Deferred verification: checking %d active link(s) against current state",
+                     len(self.active_links))
+
+        successp = True
+        conflicts = []
+        for link in self.active_links:
+            successp, conflicts = self.check_link_against_state(link, successp, conflicts)
+            if self.trace:
+                if successp:
+                    log.info("    OK: %s", link)
+                else:
+                    log.warning("    VIOLATION: %s", link)
+
+        return successp, conflicts
+
     def observe_state(self, state):
         """
         This function takes as input a new state update (one changed predicate) and determines if a causal link has been broken
