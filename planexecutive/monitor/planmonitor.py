@@ -67,10 +67,17 @@ class CausalLinkMonitor:
 
         log.info("ACTION START: %s", action.operator)
 
-        # Deactivates active links that action consumes.
+        # Deactivates active links that action consumes.  We match by
+        # operator-name string rather than by `==` because `Action` does
+        # not define `__eq__`, so a default identity comparison would miss
+        # any case where the link's consumer Action and the resolved
+        # `action` happen to be distinct instances representing the same
+        # logical action.  Matching by `operator` is the canonical
+        # identifier used everywhere else (Action.__str__, link strings,
+        # event-name parsing) so it's the safe comparison.
         consumed = []
         for link in self.active_links:
-            if action == link.consumer:
+            if action.operator == link.consumer.operator:
                 consumed.append(link)
 
         # Always remove consumed links.
@@ -93,12 +100,20 @@ class CausalLinkMonitor:
     #  - Check new links against state.
 
     def monitor_completed_action(self, action: am.Action, successp: bool, conflicts: list[pp.LinkConflict]):
-        # Tells monitor that action was just completed and asks to check effects.
-        # Monitor activates causal links produced by action, and
-        # checks the produced links against the current state.
-        # Assume:
-        # - Action was just completed.
-        # - State was observed and updated since action produced its effects.
+        # Tells monitor that action was just completed and activates the
+        # causal links it produces.  We DO NOT immediately check those links
+        # against ``self.current_state``: the END event almost always races
+        # the state observation that reflects the action's effects, so a
+        # synchronous check here would report spurious conflicts against the
+        # pre-action world state.  The two real check paths handle this:
+        #   1. ``check_state_change`` — fires when the state observation
+        #      arrives via ``/observe-state-update``, and inspects every
+        #      active link against the incoming assignment.
+        #   2. ``verify_active_links`` — the deferred re-check scheduled by
+        #      ``MonitorServer._schedule_deferred_verification`` after
+        #      ``LINK_VERIFY_DELAY`` seconds (default 2s), which catches
+        #      links whose state observation never arrived through
+        #      ``/observe-state-update``.
 
         log.info("ACTION END: %s", action.operator)
 
@@ -112,18 +127,8 @@ class CausalLinkMonitor:
                 log.info("  %s activates %d link(s):", action.operator, len(slinks))
                 for slink in slinks:
                     log.info("    Activated: %s", slink)
-                log.info("  Checking newly activated links against current state:")
-
-            # Check each link produced against the current state.
             for link in slinks:
                 self.active_links.append(link)
-                successp, conflicts = self.check_link_against_state(link, successp, conflicts)
-
-                if self.trace:
-                    if successp:
-                        log.info("    OK: state satisfies %s", link)
-                    else:
-                        log.warning("    VIOLATION: state violates %s", link)
 
         if self.trace:
             if self.active_links == list():
@@ -208,14 +213,31 @@ class CausalLinkMonitor:
         if self.trace:
             log.info("Observed event: raw=%s action=%s timing=%s", raw_name, action_name, timing)
 
+        # Pick the Action instance whose role in some causal link matches
+        # the event's timing.  For START events we want the *consumer* side
+        # (because we'll be deactivating links where this action is the
+        # consumer); for END events we want the *producer* side (because
+        # we'll be activating its successor links).  Falling back to either
+        # side is fine when neither role is found, but matching by role
+        # first avoids returning an Action whose successor_links /
+        # predecessor_links are populated for the wrong direction.
         action = None
+        prefer_consumer = (timing == "START")
         for l in self.links:
-            if l.producer.operator == action_name:
-                action = l.producer
-                break
-            if l.consumer.operator == action_name:
+            if prefer_consumer and l.consumer.operator == action_name:
                 action = l.consumer
                 break
+            if (not prefer_consumer) and l.producer.operator == action_name:
+                action = l.producer
+                break
+        if action is None:
+            for l in self.links:
+                if l.producer.operator == action_name:
+                    action = l.producer
+                    break
+                if l.consumer.operator == action_name:
+                    action = l.consumer
+                    break
 
         if action is None:
             log.warning("No action found in causal links matching '%s' (from event '%s') — event ignored",
@@ -256,10 +278,22 @@ class CausalLinkMonitor:
 
     def observe_state(self, state):
         """
-        This function takes as input a new state update (one changed predicate) and determines if a causal link has been broken
-        :param state: predicate with new assignment
-        :return: True if causal links still hold, false otherwise
+        This function takes as input a new state update (one or more changed
+        predicates) and determines if a causal link has been broken.
+
+        The update is always applied to ``self.current_state`` *before* link
+        checking, so the recorded world state stays in sync with reality even
+        when the update itself violates an active causal link.  Reporting the
+        violation is independent from recording the new value: callers see the
+        conflict via the returned tuple while the monitor's view of the world
+        still advances.
+        :param state: dict of variable → value assignments
+        :return: (successp, conflicts)
         """
         if self.trace:
             log.info("Observed state update: %s", state)
+        # Record the update first so subsequent link-vs-state checks (and the
+        # /current-state endpoint) reflect the latest observation, regardless
+        # of whether this update violates an active link.
+        self.current_state.update_state(state)
         return self.check_state_change(state, True, [])

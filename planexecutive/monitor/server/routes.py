@@ -21,6 +21,17 @@ async def initialize_state_plan(request: Request):
     monitor_server.initialize_plan(plan)
     return {"status": "State plan initialized successfully"}
 
+@router.post("/resume-state-plan")
+async def resume_state_plan(request: Request):
+    """Re-initialize the monitor with a new plan while preserving the
+    previously observed world state.  Use this for mid-execution resumes
+    (e.g. after a fault halt) so the new plan does not start from a blank
+    state representation."""
+    monitor_server = request.app.state.monitor_server
+    plan = await StatePlanPayloadAdapter.parse_state_plan_json(request)
+    monitor_server.initialize_plan(plan, preserve_state=True)
+    return {"status": "State plan resumed successfully"}
+
 @router.post("/observe-state-update")
 async def receive_state_update(request: Request):
     monitor_server = request.app.state.monitor_server

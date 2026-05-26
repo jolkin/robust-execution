@@ -30,19 +30,41 @@ class MonitorServer:
         self._callback_url = VIOLATION_CALLBACK_URL
         self._plan_vis_url = PLAN_VIS_URL
 
-    def initialize_plan(self, plan):
+    def initialize_plan(self, plan, preserve_state: bool = False):
         """
-        At the beginning ofexecution, we need to initialize the plan we are monitoring
-        This acts as a preprocessing step for the monitor to associate each causal link with its respective start and end event.
-        NOTE: This is currently implemented for a non-receding horizon executive without mid-execution plan updates.
+        At the beginning of execution, initialize the plan we are monitoring.
+        This acts as a preprocessing step for the monitor to associate each
+        causal link with its respective start and end event.
+
+        When ``preserve_state`` is True, the new monitor inherits the
+        ``current_state`` assignments from the previous monitor (if any) so
+        that mid-execution continuations (e.g. after a fault halts the mission)
+        can re-plan without losing the observed world state.
         :param plan: Partially ordered plan to be executed
-        :return:None
+        :param preserve_state: Carry over assignments from the previous monitor
+        :return: None
         """
         self.lock.acquire()
-        #TODO: Currently this is just initializing the causal monitor but that code right now does not do the expected preprocessing
-        log.info("Initializing causal link monitor with plan '%s'", getattr(plan, 'name', '?'))
-        self.monitor = CausalLinkMonitor(plan)
-        self.lock.release()
+        try:
+            log.info(
+                "Initializing causal link monitor with plan '%s' (preserve_state=%s)",
+                getattr(plan, 'name', '?'), preserve_state,
+            )
+            prior_assignments = None
+            if preserve_state and self.monitor is not None:
+                prior_assignments = dict(self.monitor.current_state.assignments)
+                log.info("Carrying over %d state assignment(s) from previous monitor",
+                         len(prior_assignments))
+
+            self.monitor = CausalLinkMonitor(plan)
+
+            if prior_assignments:
+                # Copy over each prior Assignment into the new monitor's
+                # CurrentState so subsequent link checks see the post-fault
+                # world state instead of starting from a blank slate.
+                self.monitor.current_state.assignments.update(prior_assignments)
+        finally:
+            self.lock.release()
 
     def initialize_full_plan(self, plan):
         """Alias for initialize_plan for API compatibility"""
@@ -123,14 +145,21 @@ class MonitorServer:
         return active_links
 
     def get_current_state(self):
-        """Get the current state from the monitor"""
+        """Get the current state from the monitor as a JSON-serializable dict
+        mapping variable names to their most recently observed values."""
         self.lock.acquire()
-        if self.monitor is None:
-            state = {}
-        else:
-            state = self.monitor.current_state.__dict__ if hasattr(self.monitor, 'current_state') else {}
-        self.lock.release()
-        return state
+        try:
+            if self.monitor is None or not hasattr(self.monitor, "current_state"):
+                return {"assignments": {}}
+            assignments = self.monitor.current_state.assignments
+            return {
+                "assignments": {
+                    var: {"variable": a.variable, "value": a.value}
+                    for var, a in assignments.items()
+                }
+            }
+        finally:
+            self.lock.release()
 
     async def report_violations(self, conflicts, source: str):
         """POST violation details to the configured callback URL."""
