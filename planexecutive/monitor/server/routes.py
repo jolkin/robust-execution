@@ -62,4 +62,11 @@ async def get_active_links(request: Request):
 async def get_current_state(request: Request):
     monitor_server = request.app.state.monitor_server
     current_state = monitor_server.get_current_state()
+    # Log the snapshot served on every /current-state query so the monitor
+    # log makes it easy to see what view of the world an external client
+    # (Janeway's `/state` proxy, the visualization, etc.) just read.
+    assignments = current_state.get("assignments", {}) if isinstance(current_state, dict) else {}
+    flat = {var: entry.get("value") if isinstance(entry, dict) else entry
+            for var, entry in assignments.items()}
+    log.info("Current state queried (%d assignment(s)): %s", len(flat), flat)
     return current_state

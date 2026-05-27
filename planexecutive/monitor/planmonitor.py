@@ -16,10 +16,35 @@ class CausalLinkMonitor:
         self.trace = trace  # Should we trace monitoring?
         p = total_order_plan.partial_order_plan
         self.links = p.links # All links to be monitored.
-        self.active_links = [] # No active links until start action dispatched.
+        self.active_links = []  # Populated as actions are observed.
 
         # Encode the current_state as a mutable object.
         self.current_state = cs.CurrentState([],self.trace)
+
+        # Seed `current_state` with the plan's declared initial values so
+        # variables like HOUSE1.FIRE appear in the world view immediately
+        # — without this, they only enter `current_state` when an action's
+        # effect explicitly posts a change, which means the /state
+        # endpoint reports an incomplete world and link checks rooted at
+        # the initial value silently no-op (state.value(var) returns
+        # None).  The adapter supplies a {variable: value} map under
+        # both lowercase and uppercase spellings so whatever convention
+        # downstream code uses, the lookup succeeds.
+        initial = getattr(total_order_plan, "initial_assignments", None) or {}
+        if initial:
+            self.current_state.update_state(initial)
+            log.info("Seeded current_state with %d initial assignment(s)",
+                     len(initial))
+
+        # Event-id → Action maps from the adapter (when available).  These
+        # let `observe_event` resolve an observed event directly to its
+        # corresponding Action without parsing the event name and string-
+        # matching against operators — and they're how observations of the
+        # plan-start event reach the synthetic start_action so its
+        # initial-state precondition links activate naturally on the first
+        # observation of the "start" event.
+        self._start_event_to_action = getattr(total_order_plan, "start_event_to_action", None)
+        self._end_event_to_action = getattr(total_order_plan, "end_event_to_action", None)
 
         # Log plan summary on initialization.
         log.info("CausalLinkMonitor initialized with %d causal link(s) across %d action(s)",
@@ -117,17 +142,26 @@ class CausalLinkMonitor:
 
         log.info("ACTION END: %s", action.operator)
 
-        # Activate each link that action produces.
+        # Activate each link that action produces.  Skip any link that is
+        # already in `active_links` so a duplicate END observation
+        # (e.g. one arriving via the telemetry WebSocket *and* a direct
+        # POST to /observe-event from a visualization-as-oracle setup)
+        # doesn't double-register the same link — that would inflate the
+        # active-links list and cause spurious conflicts when the next
+        # state observation lands.
         slinks = action.successor_links
         if slinks == list():
             if self.trace:
                 log.info("  %s produces no new links", action.operator)
         else:
+            newly_activated = [link for link in slinks if link not in self.active_links]
             if self.trace:
-                log.info("  %s activates %d link(s):", action.operator, len(slinks))
-                for slink in slinks:
+                log.info("  %s produced %d link(s); %d newly activated, %d already active",
+                         action.operator, len(slinks),
+                         len(newly_activated), len(slinks) - len(newly_activated))
+                for slink in newly_activated:
                     log.info("    Activated: %s", slink)
-            for link in slinks:
+            for link in newly_activated:
                 self.active_links.append(link)
 
         if self.trace:
@@ -202,46 +236,66 @@ class CausalLinkMonitor:
     def observe_event(self, event):
         """
         This function takes as input an event, and updates the active causal links based on which event has just been observed.
-        The action name is derived by stripping start/end suffixes from the event name.
+
+        Resolution is by event id when the plan was built via
+        ``StatePlanPayloadAdapter`` (which attaches
+        ``start_event_to_action`` / ``end_event_to_action`` maps for direct
+        lookup).  This is both faster than the legacy operator-string
+        search AND lets the plan-start event resolve cleanly to the
+        synthetic start_action — observing the plan-start event then
+        activates its successor links via ``monitor_completed_action`` the
+        same way any other action's END event does.
+
+        Falls back to the legacy operator-string match for plans built via
+        other adapters that don't expose the event-id maps.
+
         :param event: Observed Event dict with 'action_name' and 'timing'
         :return: (successp, conflicts)
         """
         raw_name = event["action_name"]
-        action_name = self._event_to_action_name(raw_name)
         timing = event["timing"]
 
-        if self.trace:
-            log.info("Observed event: raw=%s action=%s timing=%s", raw_name, action_name, timing)
-
-        # Pick the Action instance whose role in some causal link matches
-        # the event's timing.  For START events we want the *consumer* side
-        # (because we'll be deactivating links where this action is the
-        # consumer); for END events we want the *producer* side (because
-        # we'll be activating its successor links).  Falling back to either
-        # side is fine when neither role is found, but matching by role
-        # first avoids returning an Action whose successor_links /
-        # predecessor_links are populated for the wrong direction.
         action = None
-        prefer_consumer = (timing == "START")
-        for l in self.links:
-            if prefer_consumer and l.consumer.operator == action_name:
-                action = l.consumer
-                break
-            if (not prefer_consumer) and l.producer.operator == action_name:
-                action = l.producer
-                break
-        if action is None:
+
+        # Preferred path: direct event-id lookup.
+        if timing == "START" and self._start_event_to_action is not None:
+            action = self._start_event_to_action.get(raw_name)
+        elif self._end_event_to_action is not None:
+            action = self._end_event_to_action.get(raw_name)
+
+        if action is not None:
+            action_name = action.operator
+            if self.trace:
+                log.info("Observed event: raw=%s action=%s timing=%s",
+                         raw_name, action_name, timing)
+        else:
+            # Fallback: parse the event name and string-match against
+            # action operators.  Kept for compatibility with PlanPayload
+            # adapter-built plans that don't carry the event-id maps.
+            action_name = self._event_to_action_name(raw_name)
+            if self.trace:
+                log.info("Observed event: raw=%s action=%s timing=%s (operator match)",
+                         raw_name, action_name, timing)
+            prefer_consumer = (timing == "START")
             for l in self.links:
-                if l.producer.operator == action_name:
-                    action = l.producer
-                    break
-                if l.consumer.operator == action_name:
+                if prefer_consumer and l.consumer.operator == action_name:
                     action = l.consumer
                     break
+                if (not prefer_consumer) and l.producer.operator == action_name:
+                    action = l.producer
+                    break
+            if action is None:
+                for l in self.links:
+                    if l.producer.operator == action_name:
+                        action = l.producer
+                        break
+                    if l.consumer.operator == action_name:
+                        action = l.consumer
+                        break
 
         if action is None:
-            log.warning("No action found in causal links matching '%s' (from event '%s') — event ignored",
-                        action_name, raw_name)
+            log.warning("No action found in causal links matching '%s' (timing=%s) — event ignored",
+                        raw_name, timing)
             return True, []
 
         if timing == "START":

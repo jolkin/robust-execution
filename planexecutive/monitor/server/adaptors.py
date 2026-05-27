@@ -10,6 +10,30 @@ import model.actions.action as am
 import model.states.assignment as asn
 
 
+def _find_effect_establisher(actions, condition):
+    """Return the first action whose end-effect produces ``condition``
+    (matching both variable and value), or None if no action establishes it.
+
+    Used by the causal-link reconstruction in `StatePlanPayloadAdapter` to
+    rewire links that Kirk routed back to the plan's start event when an
+    intermediate action's effect is actually what re-establishes the
+    precondition.  Selecting the first match is good enough for the
+    monitoring path — if multiple actions establish the same condition,
+    the link will be activated on whichever one's end event the monitor
+    sees first and then consumed by the consumer's start, which is the
+    correct dynamic-monitoring behaviour.
+    """
+    if condition is None:
+        return None
+    target_var = condition.variable
+    target_val = condition.value
+    for action in actions:
+        for eff in getattr(action, "effects", []) or []:
+            if eff.variable == target_var and eff.value == target_val:
+                return action
+    return None
+
+
 class StatePlanPayloadAdapter:
     """Parse a Kirk state plan JSON and build a plan with a PartialOrderPlan
     whose causal links come directly from the annotated temporal constraints."""
@@ -73,26 +97,40 @@ class StatePlanPayloadAdapter:
         start_event_to_action = {}
         end_event_to_action = {}
         actions = []
-        start_action = None
 
         for (start_ev, end_ev), info in action_info.items():
             action = am.Action(info["name"], info["preconditions"], info["effects"])
             actions.append(action)
             start_event_to_action[start_ev] = action
             end_event_to_action[end_ev] = action
-            if start_ev.startswith("plan-setup"):
-                start_action = action
 
-        if start_action is None and actions:
-            start_action = actions[0]
+        # Build a SYNTHETIC start action that exists solely to be the
+        # producer of any causal link rooted at the plan's start event
+        # (a "supported-by-initial-state" precondition).  Keeping this
+        # separate from the real actions means the monitor can route a
+        # `"start"` END observation directly to it via the event-id map
+        # without conflating it with the first real action — and a
+        # later observation of a real action's END can't accidentally
+        # consume the synthetic start_action's successor links.
+        start_action = am.Action("_plan_start_", [], [])
 
-        # Map the plan's declared startEvent to the start action so causal
-        # links originating from it can find their producer.
-        if start_action is not None:
-            plan_start_event = plan_data.get("startEvent", "")
-            if plan_start_event:
-                end_event_to_action.setdefault(plan_start_event, start_action)
-                start_event_to_action.setdefault(plan_start_event, start_action)
+        # Map every reasonable id for the plan's start event to the
+        # synthetic start_action so the monitor can resolve it by event
+        # id in either map.  We cover:
+        #   - the plan's declared `startEvent` field (e.g. "EV66596"),
+        #   - any state-space event whose $id matches "start"
+        #     (case-insensitive) — Kirk lowercases symbol names on
+        #     output so the same event can show up here under a
+        #     different id than what's in `startEvent`.
+        plan_start_event = plan_data.get("startEvent", "")
+        if plan_start_event:
+            start_event_to_action.setdefault(plan_start_event, start_action)
+            end_event_to_action.setdefault(plan_start_event, start_action)
+        for ev in plan_data.get("stateSpace", {}).get("events", []):
+            ev_id = ev.get("$id", "")
+            if isinstance(ev_id, str) and ev_id.lower() == "start":
+                start_event_to_action.setdefault(ev_id, start_action)
+                end_event_to_action.setdefault(ev_id, start_action)
 
         # ── Build CausalLinks from annotated temporal constraints ───────
         links = []
@@ -118,6 +156,27 @@ class StatePlanPayloadAdapter:
             producer = end_event_to_action.get(from_event)
             consumer = start_event_to_action.get(to_event)
 
+            # Kirk emits causal links rooted at the plan start event even
+            # when the precondition is actually re-established by an
+            # intervening action's effect.  For monitoring purposes we
+            # want the producer to be the ACTUAL establisher so the link
+            # only goes active between that action's end and the
+            # consumer's start — not from t=0 onward, which would fire
+            # spurious violations on any intermediate write to the same
+            # variable.
+            #
+            # When the from_event isn't an episode-end, look through every
+            # action's end-effects for one that matches the link's
+            # (variable, value).  If we find one, rewire the producer to
+            # that action; otherwise the precondition is truly initial
+            # and we attach it to start_action.
+            if producer is None and consumer is not None:
+                establisher = _find_effect_establisher(actions, condition)
+                if establisher is not None:
+                    producer = establisher
+                elif start_action is not None:
+                    producer = start_action
+
             if producer and consumer:
                 link = CausalLink(condition, producer, consumer)
                 producer.successor_links.append(link)
@@ -139,11 +198,56 @@ class StatePlanPayloadAdapter:
         plan = _PlanWrapper()
         plan.name = plan_name
         plan.partial_order_plan = partial_order_plan
+        # Expose the event-id → Action maps so the monitor can resolve
+        # observed events directly (by id) instead of round-tripping
+        # through `_event_to_action_name` and string-matching against
+        # every action's operator.  The synthetic start_action is one of
+        # the values here too, which lets the monitor route a "start"
+        # END observation to it naturally — no pre-activation needed.
+        plan.start_event_to_action = start_event_to_action
+        plan.end_event_to_action = end_event_to_action
+
+        # Pull initial values out of every state-space variable's
+        # `rmpl/initialValue` annotation and pass them along so the
+        # monitor can seed `current_state` at plan-load time.  Otherwise
+        # variables like HOUSE1.FIRE only enter the monitor's world view
+        # when an action's effect explicitly posts a change — which means
+        # the /state endpoint reports an incomplete world, and any link
+        # condition rooted at the initial value silently passes its check
+        # because `state.value(var)` returns None.
+        #
+        # Variable ids in the state space are typically lowercase
+        # (`house1.fire`), but causal-link conditions and external state
+        # observations are typically uppercase (`HOUSE1.FIRE`).  We
+        # canonicalise on UPPERCASE here — that matches what causal-link
+        # conditions use and what the visualization posts in
+        # `/observe-state-update` — and rely on the route normalising
+        # incoming keys to uppercase too so the world view has a single
+        # entry per logical variable.
+        initial_assignments = {}
+        state_space = plan_data.get("stateSpace", {})
+        for sv in state_space.get("stateVariables", []):
+            var_id = sv.get("$id", "")
+            sv_anns = sv.get("$annotations", {}) or {}
+            if "rmpl/initialValue" not in sv_anns:
+                continue
+            init_val = sv_anns["rmpl/initialValue"]
+            if not isinstance(var_id, str) or not var_id:
+                continue
+            initial_assignments[var_id.upper()] = init_val
+        plan.initial_assignments = initial_assignments
         return plan
 
     @staticmethod
     def _constraint_to_assignment(constraint: dict):
-        """Convert a state constraint dict to an Assignment (or None)."""
+        """Convert a state constraint dict to an Assignment (or None).
+
+        Variable names are upper-cased so action preconditions/effects
+        line up with causal-link condition variables (which the adapter
+        also upper-cases) — that lets ``_find_effect_establisher`` match
+        an action's effect against a from-start link's condition and
+        rewire the producer correctly.
+        """
         expr = constraint.get("expression", {})
         if expr.get("$type") == "equalApplication":
             left = expr.get("left", {})
@@ -151,7 +255,7 @@ class StatePlanPayloadAdapter:
                 variable = left.get("stateVar", "")
                 value = expr.get("right")
                 if variable:
-                    return asn.Assignment(variable, value)
+                    return asn.Assignment(variable.upper(), value)
         return None
 
     @staticmethod
@@ -177,12 +281,17 @@ class StatePlanPayloadAdapter:
 
     @staticmethod
     def _causal_link_to_assignment(cl_annotation: dict):
-        """Convert a causalLink annotation (StateConstraintExpression) to an Assignment."""
+        """Convert a causalLink annotation (StateConstraintExpression) to an Assignment.
+
+        Variable names are upper-cased so they match the canonical form
+        used everywhere else in the monitor (current_state keys, action
+        preconditions/effects, incoming state updates).
+        """
         if cl_annotation.get("$type") == "equalApplication":
             variable = cl_annotation.get("left", "")
             value = cl_annotation.get("right")
             if variable and isinstance(variable, str):
-                return asn.Assignment(variable, value)
+                return asn.Assignment(variable.upper(), value)
         return None
 
 
@@ -213,11 +322,20 @@ class StateUpdatePayloadAdapter:
 
     @staticmethod
     async def parse_update_json(request: Request):
-        """Parse a state update JSON from the request body"""
+        """Parse a state update JSON from the request body.
+
+        Normalises variable keys to UPPERCASE so the monitor's
+        ``current_state`` ends up with one entry per logical variable.
+        Causal-link conditions use uppercase too, so this keeps writes,
+        lookups, and reads aligned on a single canonical spelling.
+        """
         try:
             body = await request.json()
-            # The state update should be a dictionary of variable -> value mappings
-            # For example: {"Q": "False", "P": "True"}
+            if isinstance(body, dict):
+                return {
+                    (k.upper() if isinstance(k, str) else k): v
+                    for k, v in body.items()
+                }
             return body
         except json.JSONDecodeError:
             raise ValueError("Invalid JSON in request body")
